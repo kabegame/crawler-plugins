@@ -33,11 +33,6 @@ const DEFAULT_OUT = path.join(
   WORKSPACE,
   ".kabegame/debug/data/plugins-directory",
 );
-const CLI = path.join(
-  WORKSPACE,
-  "target/release",
-  process.platform === "win32" ? "kabegame-cli.exe" : "kabegame-cli",
-);
 
 // 插件目录 = package.json 的 name = `kabegame-plugin-<id>`；命令行与 .kgpg 文件名都用剥离后的 id
 // （与 package-plugin.ts / kabegame-core `plugin_id_from_package_name` 同构）。
@@ -146,11 +141,6 @@ function pack(name) {
 }
 
 // ---------- 主流程 ----------
-if (!fs.existsSync(CLI))
-  die(
-    `找不到 ${CLI}\n  打包由 kabegame-cli plugin pack 实现，先在仓库根构建：\n  deno task b -c kabegame-cli --release`,
-  );
-
 console.log(`→ 输出目录: ${outDir}`);
 console.log(`→ 目标插件: ${targets.join(", ")}\n`);
 

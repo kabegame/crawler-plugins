@@ -13,11 +13,7 @@ description: 改完 src-crawler-plugins/plugins/kabegame-plugin-<id>/ 下的插�
 
 ## 前置
 
-打包实际由 Rust sidecar `kabegame-cli plugin pack` 完成，仓库根必须已有 release CLI：
-
-```bash
-ls ../target/release/kabegame-cli    # 不存在则：deno task b -c kabegame-cli --release
-```
+打包由 `package-plugin.ts` 自己完成，不用编译任何东西；主仓库与本仓库都跑过 `deno install` 即可（图标用的 `sharp` 装在主仓库）。
 
 `unzip` 需在 PATH 上（driver 用它校验产物）。
 
@@ -78,9 +74,7 @@ deno run -A .claude/skills/repack-crawler-plugins/driver.mjs konachan --out-dir 
 
 ## Troubleshooting
 
-- `找不到 .../target/release/kabegame-cli 请在kabegame父仓库构建cli工具！`
-  → `deno task b -c kabegame-cli --release`。若设了 `CARGO_TARGET_DIR`，脚本会去那个
-  target 里找。
+- 找不到 `sharp` → 在主仓库根跑 `deno install`；找不到 `fflate` → 在本仓库跑 `deno install`。
 - `✗ <name>  插件目录不存在` → 名字要和 `plugins/` 下的目录名完全一致（如 `anime-pictures`，
   不是 `anime_pictures`）。不带参数跑一次可列出全部合法名字。
 - `⚠ 丢失的包: ...` → 输出目录里原有的 `.kgpg` 被删了，几乎必然是有人把 `--only`

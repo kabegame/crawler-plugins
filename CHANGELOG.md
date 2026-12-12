@@ -4,6 +4,10 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [SemVer](https://semver.org/lang/zh-CN/)。
 
+## 【4.7.0.1】
+### Changed
+- 打包脚本 `package-plugin.ts` 自己校验清单、写出 `.kgpg`，不再需要先编译 `kabegame-cli`；同一份插件源码打出的包内容不变。
+
 ## 【4.6.1.1】
 ### Added
 - theanimegallery（0.1.0）：theanimegallery.com 动漫壁纸站，首页精选（默认，约 24 张）/ 分类（46 个站点分类，固化在配置下拉里）/ 搜索（按关键词）三种模式，每种一次抓取最多 80 张原图（站点列表与搜索均无分页）；站点搜索标签、内容标签与分类分别挂到 `theanimegallery/tag`、`theanimegallery/label`、`theanimegallery/category` 标签画册，详情模板还原源站标签 chips 配色。

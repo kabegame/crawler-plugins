@@ -1,18 +1,24 @@
 #!/usr/bin/env -S deno run -A
 
 /**
- * 打包插件为 .kgpg 格式
- * 按内置路径模式（getDefaultPatterns）计算需要打包的文件
+ * 批量打包插件为 .kgpg：先跑插件自己的构建，再校验清单、打包。
+ *
+ * 不依赖任何编译产物（主程序编译之前就要先打好插件）。sharp 用的是主仓库装的那份。
  */
 
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { dirname } from "path";
-import { glob } from "glob";
 import { spawnSync } from "child_process";
 import chalk from "chalk";
 import { Command } from "commander";
+import { zipSync, type Zippable } from "fflate";
+import sharp from "sharp";
+import {
+  isBannerAsset,
+  normalizeAssetPath,
+} from "../apps/kabegame/src/utils/assetPath";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -23,111 +29,12 @@ const DEFAULT_OUTPUT_DIR = path.join(__dirname, "packed");
 
 const PLUGIN_ICON_PACKED_SUFFIX = ".icon.png";
 
-// 统一实现：改为调用 Rust sidecar `kabegame-cli plugin pack`
 const WORKSPACE_ROOT = path.resolve(__dirname, "..");
-const TAURI_DIR = path.join(WORKSPACE_ROOT, "src-tauri");
-// 与 scripts/utils.ts 的 TARGET_DIR 语义一致:优先 CARGO_TARGET_DIR(相对值按仓库根解析),
-// 否则默认 <root>/target。保证隔离构建(如 CARGO_TARGET_DIR=target-22,在 22.04 VM 内降 glibc
-// 地板)时,打包 .kgpg 用的 cli 与主构建同处一个 target,而不是误用旧的 target/release 产物。
-const TARGET_DIR = process.env.CARGO_TARGET_DIR
-  ? path.isAbsolute(process.env.CARGO_TARGET_DIR)
-    ? process.env.CARGO_TARGET_DIR
-    : path.join(WORKSPACE_ROOT, process.env.CARGO_TARGET_DIR)
-  : path.join(WORKSPACE_ROOT, "target");
-const CLI_NAME =
-  process.platform === "win32" ? "kabegame-cli.exe" : "kabegame-cli";
-// KABEGAME_CLI 可指定打包用的 cli（kabegame-plugin skill 默认用 target/debug 的 dev 版）
-const CLI_EXE = process.env.KABEGAME_CLI || path.join(TARGET_DIR, "release", CLI_NAME);
-
-interface PluginFile {
-  relativePath: string;
-  absolutePath: string;
-}
 
 interface PluginResult {
   name: string;
   success: boolean;
   error?: string;
-}
-
-interface PluginPackageJson {
-  name?: string;
-  kbPackageVersion?: number;
-  kbConfig?: unknown;
-  main?: string;
-  scripts?: Record<string, string>;
-}
-
-function validateVarDefs(pkg: PluginPackageJson): void {
-  if (pkg.kbConfig === undefined) return;
-  if (!Array.isArray(pkg.kbConfig)) throw new Error("kbConfig 必须是数组");
-  const defs = pkg.kbConfig as Array<Record<string, unknown>>;
-  const indexes = new Map<string, number>();
-  for (const [index, def] of defs.entries()) {
-    const key = typeof def?.key === "string" ? def.key : "";
-    if (!key) throw new Error(`kbConfig[${index}] 缺少 key`);
-    if (indexes.has(key)) throw new Error(`变量 key \`${key}\` 重复`);
-    indexes.set(key, index);
-
-    if (def.type === "options" || def.type === "checkbox") {
-      const seen = new Set<string>();
-      for (const option of Array.isArray(def.options) ? def.options : []) {
-        const variable = typeof option === "string" ? option : (option as Record<string, unknown>)?.variable;
-        if (typeof variable !== "string") continue;
-        if (seen.has(variable)) throw new Error(`变量 \`${key}\` 的选项 variable \`${variable}\` 重复`);
-        seen.add(variable);
-      }
-    }
-  }
-
-  const edges = defs.map(() => [] as number[]);
-  const addWhen = (owner: number, when: unknown) => {
-    if (!when || typeof when !== "object" || Array.isArray(when)) return;
-    for (const depKey of Object.keys(when)) {
-      const dep = indexes.get(depKey);
-      if (dep !== undefined) edges[owner].push(dep);
-    }
-  };
-  for (const [index, def] of defs.entries()) {
-    addWhen(index, def.when);
-    for (const option of Array.isArray(def.options) ? def.options : []) {
-      if (option && typeof option === "object") addWhen(index, (option as Record<string, unknown>).when);
-    }
-    edges[index] = [...new Set(edges[index])];
-  }
-
-  const states = defs.map(() => 0);
-  const stack: number[] = [];
-  const visit = (node: number): void => {
-    states[node] = 1;
-    stack.push(node);
-    for (const next of edges[node]) {
-      if (states[next] === 0) visit(next);
-      else if (states[next] === 1) {
-        const start = stack.indexOf(next);
-        const path = [...stack.slice(start), next].map((item) => String(defs[item].key));
-        throw new Error(`when 依赖成环: ${path.join(" -> ")}`);
-      }
-    }
-    stack.pop();
-    states[node] = 2;
-  };
-  for (let index = 0; index < defs.length; index += 1) {
-    if (states[index] === 0) visit(index);
-  }
-}
-
-function validatePluginId(pluginId: string): void {
-  const byteLength = new TextEncoder().encode(pluginId).length;
-  if (
-    byteLength === 0 ||
-    byteLength > 64 ||
-    !/^[a-zA-Z0-9_-]+$/.test(pluginId)
-  ) {
-    throw new Error(
-      `插件 ID "${pluginId}" 不合规：只允许 ASCII 字母、数字、_ 和 -，且不超过 64 字节`,
-    );
-  }
 }
 
 /** 插件包名（= 目录名）的可选前缀；插件 id 是剥离后的值。 */
@@ -149,38 +56,6 @@ function resolvePluginDirName(arg: string): string {
   const prefixed = PLUGIN_PACKAGE_PREFIX + pluginIdFromPackageName(arg);
   if (fs.existsSync(path.join(PLUGIN_DIR, prefixed))) return prefixed;
   return arg;
-}
-
-function ensureCli(): void {
-  if (!fs.existsSync(CLI_EXE)) {
-    throw new Error(`找不到 cli ${CLI_EXE} 请在kabegame父仓库构建cli工具！`);
-  }
-  // console.log(chalk.blue("🔧 构建 kabegame-cli（用于打包 .kgpg）..."));
-  // const r = spawnSync(
-  //   "cargo",
-  //   ["build", "--manifest-path", CARGO_TOML, "-p", "kabegame-cli"],
-  //   {
-  //     cwd: TAURI_DIR,
-  //     stdio: "inherit",
-  //     env: { ...process.env },
-  //   }
-  // );
-  // if (r.status !== 0) {
-  //   throw new Error("构建 kabegame-cli 失败（请确认 Rust 工具链可用）");
-  // }
-  // cliBuilt = true;
-}
-
-function cliPackPlugin(pluginDir: string, outputFile: string): void {
-  ensureCli();
-  const r = spawnSync(
-    CLI_EXE,
-    ["plugin", "pack", "--plugin-dir", pluginDir, "--output", outputFile],
-    { cwd: WORKSPACE_ROOT, stdio: "inherit" },
-  );
-  if (r.status !== 0) {
-    throw new Error(`kabegame-cli 打包失败: ${path.basename(outputFile)}`);
-  }
 }
 
 function commandExists(command: string): boolean {
@@ -220,15 +95,10 @@ function ensureSdkBuilt(): void {
   }
 }
 
-function runPluginBuild(pluginDir: string, pkg: PluginPackageJson): void {
-  const buildScript = pkg.scripts?.build;
-  if (typeof buildScript !== "string" || buildScript.trim().length === 0) {
-    return;
-  }
+function runPluginBuild(pluginDir: string): void {
   ensureSdkBuilt();
 
-  // deno 优先（项目工具链），npm 次之，bun 兜底。构建职责集中在这里：
-  // kabegame-cli plugin pack 只打包已构建好的目录，不再自己跑 build。
+  // deno 优先（项目工具链），npm 次之，bun 兜底
   const [runner, args] = commandExists("deno")
     ? ["deno", ["task", "build"]]
     : commandExists("npm")
@@ -288,266 +158,251 @@ function cleanupPackedPluginIconFiles(
   }
 }
 
-/**
- * 打包文件路径模式（nx/project.json 已移除，内置模式即唯一来源）
- */
-function getInputPatterns(): string[] {
-  return getDefaultPatterns();
+// 以下是 .kgpg 的校验与写出，规则和格式与 Kabegame 命令行的 `plugin pack` 相同，改一边要跟着改另一边。
+
+type Manifest = Record<string, any>;
+
+/** 校验清单本身，返回插件 id。 */
+function checkManifest(pkg: Manifest, dirName: string): string {
+  if (pkg.kbPackageVersion !== 3) {
+    throw new Error("只支持 kbPackageVersion 为 3 的插件");
+  }
+  if (pkg.name !== dirName) {
+    throw new Error(
+      `package.json 的 name "${pkg.name}" 必须等于目录名 "${dirName}"`,
+    );
+  }
+  const pluginId = pluginIdFromPackageName(dirName);
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(pluginId)) {
+    throw new Error(
+      `插件 ID "${pluginId}" 不合规：只能包含 ASCII 字母、数字、_ 和 -，且不超过 64 字节`,
+    );
+  }
+  // 应用把版本编码成每段一个字节的整数，所以每段最大 255
+  const version = String(pkg.version).split(".");
+  if (
+    version.length !== 3 ||
+    version.some((part) => !/^\d+$/.test(part) || Number(part) > 255)
+  ) {
+    throw new Error(
+      `插件版本 "${pkg.version}" 不合规：需要 major.minor.patch 形式，每段不超过 255`,
+    );
+  }
+  if (!/^>=\s*\d+\.\d+\.\d+$/.test(String(pkg.engines?.kabegame).trim())) {
+    throw new Error('engines.kabegame 必须写成 ">= X.Y.Z"');
+  }
+  if (!["v8", "webview"].includes(pkg.kbBackend ?? "v8")) {
+    throw new Error(`不支持的 kbBackend: ${pkg.kbBackend}`);
+  }
+  if ("kbDocAssets" in pkg) {
+    throw new Error("kbDocAssets 已停止支持，改用 kbAssets（路径数组）");
+  }
+  if ("kbMetadataMigrations" in pkg) {
+    throw new Error("kbMetadataMigrations 已停止支持，改用 kbMetadataMigration");
+  }
+  checkVarDefs(pkg.kbConfig ?? []);
+  return pluginId;
 }
 
-/**
- * 获取默认的文件模式（作为后备方案）
- */
-function getDefaultPatterns(): string[] {
-  return [
-    "{projectRoot}/plugins/**/package.json",
-    "{projectRoot}/plugins/**/crawl.js",
-    "{projectRoot}/plugins/**/icon.png",
-    "{projectRoot}/plugins/**/README*.md",
-    "{projectRoot}/plugins/**/**/*.{jpg,jpeg,png,gif,webp,bmp,svg,ico}",
-  ];
-}
+/** 变量定义：key 与选项不重复，`when` 依赖不成环。 */
+function checkVarDefs(defs: Manifest[]): void {
+  const indexes = new Map<string, number>();
+  for (const [index, def] of defs.entries()) {
+    if (!def.key) throw new Error(`kbConfig[${index}] 缺少 key`);
+    if (!Object.keys(def).some((key) => /^name(\.|$)/.test(key))) {
+      throw new Error(`变量 "${def.key}" 缺少 name`);
+    }
+    if (indexes.has(def.key)) throw new Error(`变量 key "${def.key}" 重复`);
+    indexes.set(def.key, index);
 
-/**
- * 根据路径模式收集插件文件
- * @param pluginDir - 插件目录路径
- * @returns 文件列表
- */
-async function collectPluginFiles(pluginDir: string): Promise<PluginFile[]> {
-  const patterns = getInputPatterns();
-  const files = new Map<string, PluginFile>(); // 使用 Map 避免重复文件
+    const variables = (def.options ?? []).map((option: any) =>
+      option.variable ?? option
+    );
+    if (new Set(variables).size !== variables.length) {
+      throw new Error(`变量 "${def.key}" 的选项重复`);
+    }
+  }
 
-  for (const pattern of patterns) {
-    // 将 {projectRoot}/plugins/**/ 替换为空字符串，得到相对于插件目录的模式
-    // 例如: {projectRoot}/plugins/**/manifest.json -> manifest.json
-    //      {projectRoot}/plugins/**/README*.md -> README*.md
-    let resolvedPattern = pattern.replace("{projectRoot}/plugins/**/", "");
-
-    // 将模式中的路径分隔符统一为正斜杠（glob 库期望的格式）
-    resolvedPattern = resolvedPattern.replace(/\\/g, "/");
-
-    // 构建完整的 glob 模式（相对于插件目录）
-    // 使用 path.posix.join 确保使用正斜杠
-    const globPattern = resolvedPattern.startsWith("/")
-      ? resolvedPattern
-      : resolvedPattern;
-
-    try {
-      // 使用 cwd 选项，让 glob 相对于插件目录进行匹配
-      const matches = await glob(globPattern, {
-        cwd: pluginDir, // 相对于插件目录
-        absolute: false, // 返回相对路径
-        nodir: true, // 只匹配文件，不匹配目录
-      });
-
-      for (const filePath of matches) {
-        // 标准化路径分隔符（使用正斜杠）
-        const normalizedRelative = filePath.replace(/\\/g, "/");
-
-        // 构建绝对路径
-        const absolutePath = path.resolve(pluginDir, normalizedRelative);
-
-        // 验证文件确实存在
-        if (!fs.existsSync(absolutePath)) {
-          console.warn(
-            chalk.yellow(`⚠️  文件不存在，跳过: ${normalizedRelative}`),
-          );
-          continue;
-        }
-
-        // 跳过已存在的文件（避免重复）
-        if (!files.has(normalizedRelative)) {
-          files.set(normalizedRelative, {
-            relativePath: normalizedRelative,
-            absolutePath: absolutePath,
-          });
-        }
-      }
-    } catch (error) {
-      console.warn(
-        chalk.yellow(
-          `⚠️  模式匹配失败 ${pattern}: ${(error as Error).message}`,
-        ),
+  const done = new Set<number>();
+  const visit = (node: number, stack: number[]): void => {
+    if (done.has(node)) return;
+    if (stack.includes(node)) {
+      const cycle = [...stack.slice(stack.indexOf(node)), node];
+      throw new Error(
+        `when 依赖成环: ${cycle.map((index) => defs[index].key).join(" -> ")}`,
       );
     }
-  }
-
-  return Array.from(files.values());
+    const def = defs[node];
+    for (const { when } of [def, ...(def.options ?? [])]) {
+      for (const key of Object.keys(when ?? {})) {
+        const dep = indexes.get(key);
+        if (dep !== undefined) visit(dep, [...stack, node]);
+      }
+    }
+    done.add(node);
+  };
+  defs.forEach((_, index) => visit(index, []));
 }
 
-/**
- * 解析 README 文件，提取引用的图片路径
- */
-function extractReferencedImages(
-  docPath: string,
-  docDir: string,
-): string[] {
-  if (!fs.existsSync(docPath)) {
-    return [];
-  }
-
-  const docContent = fs.readFileSync(docPath, "utf-8");
-  const referencedImages = new Set<string>();
-
-  // 匹配 Markdown 图片格式: ![alt](path) 或 ![alt text](path)
-  const markdownImageRegex = /!\[([^\]]*)\]\(([^)]+)\)/g;
-  let match;
-  while ((match = markdownImageRegex.exec(docContent)) !== null) {
-    let imagePath = match[2].trim();
-
-    // 移除 URL 参数和锚点
-    imagePath = imagePath.split("?")[0].split("#")[0];
-
-    // 如果路径是绝对路径或 URL，跳过
+/** 清单引用的文件（ZIP 内路径 → 磁盘路径），边收边校验；没被引用的不进包。 */
+function collectFiles(pluginDir: string, pkg: Manifest): Map<string, string> {
+  const files = new Map<string, string>();
+  const add = (field: string, relPath: string): string => {
     if (
-      imagePath.startsWith("http://") ||
-      imagePath.startsWith("https://") ||
-      imagePath.startsWith("//")
+      typeof relPath !== "string" ||
+      /^$|^[\\/]|:[\\/]|(^|[\\/])\.\.([\\/]|$)/.test(relPath)
     ) {
-      continue;
+      throw new Error(`${field} 必须是插件目录内的相对路径: "${relPath}"`);
     }
-
-    // 处理相对路径（相对于 README 所在目录）
-    let fullPath: string;
-    if (path.isAbsolute(imagePath)) {
-      fullPath = imagePath;
-    } else {
-      fullPath = path.resolve(docDir, imagePath);
+    const file = path.join(pluginDir, relPath);
+    if (!fs.statSync(file, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error(`${field} 引用的文件不存在: ${relPath}`);
     }
+    files.set(relPath, file);
+    return file;
+  };
 
-    // 检查文件是否存在
-    if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-      // 确保文件在 README 所在目录内
-      const relativePath = path.relative(docDir, fullPath);
-      if (!relativePath.startsWith("..")) {
-        referencedImages.add(relativePath);
-      }
-    } else {
-      // 如果相对路径不存在，尝试直接使用文件名
-      const fileName = path.basename(imagePath);
-      const filePath = path.join(docDir, fileName);
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-        referencedImages.add(fileName);
+  add("package.json", "package.json");
+  const main = add("main", pkg.main);
+  if (!fs.readFileSync(main, "utf-8").trim()) {
+    throw new Error(`main 脚本不能为空: ${pkg.main}`);
+  }
+  if (pkg.kbMetadataMigration && !pkg.kbMetadataMigration.endsWith(".js")) {
+    throw new Error("kbMetadataMigration 必须是 .js 脚本");
+  }
+  for (const field of [
+    "kbIcon",
+    "kbDescriptionTemplate",
+    "kbMetadataMigration",
+  ]) {
+    if (pkg[field]) add(field, pkg[field]);
+  }
+  for (const field of ["kbRecommendedConfigs", "kbPathQLProviders"]) {
+    for (const relPath of pkg[field] ?? []) add(field, relPath);
+  }
+
+  const assets = new Set<string>();
+  let assetBytes = 0;
+  for (const raw of pkg.kbAssets ?? []) {
+    const asset = normalizeAssetPath(raw);
+    if (!asset) throw new Error(`kbAssets 里有不合法的路径: "${raw}"`);
+    if (assets.has(asset)) throw new Error(`kbAssets 里有重复: ${asset}`);
+    if (!/\.(jpe?g|png|gif|webp|bmp)$/i.test(asset)) {
+      throw new Error(
+        `kbAssets 不支持这种文件: ${asset}（仅 jpg / jpeg / png / gif / webp / bmp）`,
+      );
+    }
+    const { size } = fs.statSync(add("kbAssets", asset));
+    if (size > 2 * 1024 * 1024) {
+      throw new Error(`kbAssets 超过 2 MB: ${asset}（${size} 字节）`);
+    }
+    assets.add(asset);
+    assetBytes += size;
+  }
+  if (assetBytes > 10 * 1024 * 1024) {
+    console.warn(
+      chalk.yellow(
+        `⚠️  ${pkg.name}: kbAssets 总共超过 10 MB，应用会跳过超出的部分`,
+      ),
+    );
+  }
+
+  // 文档里的本地图片都要在 kbAssets 里声明；banner 图是「源」页面的橱窗图，本来就不进文档
+  const unused = new Set([...assets].filter((asset) => !isBannerAsset(asset)));
+  for (const field of ["kbDoc", "kbChangelog"]) {
+    for (const relPath of Object.values<string>(pkg[field] ?? {})) {
+      const markdown = fs.readFileSync(add(field, relPath), "utf-8");
+      for (const [, image, img] of markdown.matchAll(
+        /!\[[^\]]*\]\(([^)]+)\)|<img[^>]+src=["']([^"']+)["']/g,
+      )) {
+        const asset = normalizeAssetPath(image ?? img);
+        if (!asset) continue;
+        if (!assets.has(asset)) {
+          throw new Error(
+            `${relPath} 引用了没有在 kbAssets 声明的图片: ${asset}`,
+          );
+        }
+        unused.delete(asset);
       }
     }
   }
-
-  // 匹配 HTML img 标签: <img src="path"> 或 <img src='path'>
-  const htmlImageRegex = /<img[^>]+src=["']([^"']+)["'][^>]*>/gi;
-  while ((match = htmlImageRegex.exec(docContent)) !== null) {
-    let imagePath = match[1].trim();
-
-    // 移除 URL 参数和锚点
-    imagePath = imagePath.split("?")[0].split("#")[0];
-
-    // 如果路径是绝对路径或 URL，跳过
-    if (
-      imagePath.startsWith("http://") ||
-      imagePath.startsWith("https://") ||
-      imagePath.startsWith("//")
-    ) {
-      continue;
-    }
-
-    // 处理相对路径
-    let fullPath: string;
-    if (path.isAbsolute(imagePath)) {
-      fullPath = imagePath;
-    } else {
-      fullPath = path.resolve(docDir, imagePath);
-    }
-
-    // 检查文件是否存在
-    if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-      const relativePath = path.relative(docDir, fullPath);
-      if (!relativePath.startsWith("..")) {
-        referencedImages.add(relativePath);
-      }
-    } else {
-      const fileName = path.basename(imagePath);
-      const filePath = path.join(docDir, fileName);
-      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-        referencedImages.add(fileName);
-      }
-    }
+  for (const asset of unused) {
+    console.warn(
+      chalk.yellow(`⚠️  ${pkg.name}: kbAssets 声明了但没有文档引用: ${asset}`),
+    );
   }
-
-  return Array.from(referencedImages);
+  return files;
 }
 
-function readPluginPackageJson(pluginDir: string): PluginPackageJson | null {
-  const packagePath = path.join(pluginDir, "package.json");
-  if (!fs.existsSync(packagePath)) return null;
-  const raw = fs.readFileSync(packagePath, "utf-8");
-  return JSON.parse(raw) as PluginPackageJson;
+const KGPG_META_SIZE = 64;
+const KGPG_ICON_SIDE = 128;
+const KGPG_HEADER_SIZE = KGPG_META_SIZE + KGPG_ICON_SIDE * KGPG_ICON_SIDE * 3;
+
+/** 固定长度的头部：64 字节 meta + 128×128 RGB24 图标（没有图标时全 0）。读取端是 kabegame-core 的 `kgpg.rs`。 */
+async function kgpgHeader(iconFile?: string): Promise<Buffer> {
+  const header = Buffer.alloc(KGPG_HEADER_SIZE);
+  header.write("KGPG");
+  header.writeUInt16LE(3, 4); // 容器版本
+  header.writeUInt16LE(KGPG_META_SIZE, 6);
+  header.writeUInt16LE(KGPG_ICON_SIDE, 8);
+  header.writeUInt16LE(KGPG_ICON_SIDE, 10);
+  header.writeUInt8(1, 12); // 像素格式：1 = RGB24
+  header.writeBigUInt64LE(BigInt(KGPG_HEADER_SIZE), 16); // ZIP 的起始偏移
+  if (iconFile) {
+    // 先丢掉透明通道、得到纯 RGB 再缩放：带着透明通道缩放时 sharp 会按透明度预乘，透明处会变黑
+    const { data, info } = await sharp(iconFile)
+      .toColourspace("srgb")
+      .removeAlpha()
+      .raw()
+      .toBuffer({ resolveWithObject: true });
+    const { width, height, channels } = info;
+    const rgb = await sharp(data, { raw: { width, height, channels } })
+      .resize(KGPG_ICON_SIDE, KGPG_ICON_SIDE, {
+        fit: "fill",
+        kernel: "lanczos3",
+      })
+      .raw()
+      .toBuffer();
+    header.writeUInt8(1, 13); // 标志位：bit0 = 有图标
+    header.set(rgb, KGPG_META_SIZE);
+  }
+  return header;
 }
 
-function isV3PluginPackage(pkg: PluginPackageJson | null): boolean {
-  return (pkg?.kbPackageVersion ?? 0) >= 3;
+/** 产物只由内容决定：条目按路径排序，修改时间与权限固定。 */
+function zipFiles(files: Map<string, string>): Uint8Array {
+  const entries: Zippable = {};
+  for (const name of [...files.keys()].sort()) {
+    entries[name] = [
+      fs.readFileSync(files.get(name)!),
+      {
+        level: 6,
+        mtime: new Date(1980, 0, 1),
+        os: 3,
+        attrs: (0o100644 << 16) >>> 0,
+      },
+    ];
+  }
+  return zipSync(entries);
 }
 
+/** 构建并打包一个插件，产物是 `<outputDir>/<插件 id>.kgpg`。 */
 async function packagePlugin(
   pluginDir: string,
-  outputFile: string,
-): Promise<string> {
-  return new Promise(async (resolve, reject) => {
-    try {
-      const pkg = readPluginPackageJson(pluginDir);
-      // 目录名 = package.json 的 name（可带 kabegame-plugin- 前缀），输出 stem = 剥离后的插件 id
-      const dirName = path.basename(pluginDir);
-      if (typeof pkg?.name === "string" && pkg.name !== dirName) {
-        throw new Error(
-          `package.json name "${pkg.name}" 必须等于目录名 "${dirName}"`,
-        );
-      }
-      const pluginId = pluginIdFromPackageName(dirName);
-      validatePluginId(pluginId);
-      if (pkg) validateVarDefs(pkg);
-      const outputStem = path.basename(outputFile, ".kgpg");
-      if (outputStem !== pluginId) {
-        throw new Error(
-          `输出文件名 "${outputStem}.kgpg" 必须是插件 ID "${pluginId}.kgpg"`,
-        );
-      }
-      if (isV3PluginPackage(pkg)) {
-        const main = pkg?.main;
-        if (!main || typeof main !== "string") {
-          reject(new Error(`v3 package.json 缺少 main 字段`));
-          return;
-        }
-        const mainPath = path.join(pluginDir, main);
-        const hasBuildScript =
-          typeof pkg?.scripts?.build === "string" &&
-          pkg.scripts.build.trim().length > 0;
-        if (hasBuildScript) {
-          runPluginBuild(pluginDir, pkg);
-        }
-        if (!fs.existsSync(mainPath)) {
-          reject(new Error(`main 脚本不存在: ${mainPath}`));
-          return;
-        }
-      } else {
-        reject(
-          new Error(
-            `只支持 package.json (v3) 插件；旧清单格式不受支持`,
-          ),
-        );
-        return;
-      }
+  outputDir: string,
+): Promise<void> {
+  const pkg: Manifest = JSON.parse(
+    fs.readFileSync(path.join(pluginDir, "package.json"), "utf-8"),
+  );
+  const pluginId = checkManifest(pkg, path.basename(pluginDir));
+  if (pkg.scripts?.build) runPluginBuild(pluginDir);
 
-      if (!fs.existsSync(path.dirname(outputFile))) {
-        fs.mkdirSync(path.dirname(outputFile), { recursive: true });
-      }
-      cliPackPlugin(pluginDir, outputFile);
-      const finalSizeKB = (fs.statSync(outputFile).size / 1024).toFixed(2);
-      console.log(
-        chalk.green(`✅ ${path.basename(outputFile)} (${finalSizeKB} KB)`),
-      );
-      resolve(outputFile);
-    } catch (e) {
-      reject(e);
-    }
-  });
+  const files = collectFiles(pluginDir, pkg);
+  const header = await kgpgHeader(files.get(pkg.kbIcon));
+  const bytes = Buffer.concat([header, zipFiles(files)]);
+  fs.writeFileSync(path.join(outputDir, `${pluginId}.kgpg`), bytes);
+  const sizeKB = (bytes.length / 1024).toFixed(2);
+  console.log(chalk.green(`✅ ${pluginId}.kgpg (${sizeKB} KB)`));
 }
 
 async function packageAllPlugins(outputDir: string): Promise<void> {
@@ -590,10 +445,9 @@ async function packageAllPlugins(outputDir: string): Promise<void> {
   const promises = pluginDirs.map(async (dirName) => {
     const pluginDir = path.join(PLUGIN_DIR, dirName);
     const pluginName = pluginIdFromPackageName(dirName);
-    const outputFile = path.join(outputDir, `${pluginName}.kgpg`);
 
     try {
-      await packagePlugin(pluginDir, outputFile);
+      await packagePlugin(pluginDir, outputDir);
       // v3：不再输出 <id>.icon.png（图标在 .kgpg 固定头部）
       return { name: pluginName, success: true };
     } catch (error) {
@@ -645,11 +499,9 @@ async function packageSinglePlugin(
     fs.mkdirSync(outputDir, { recursive: true });
   }
 
-  const outputFile = path.join(outputDir, `${pluginName}.kgpg`);
-
   try {
-    await packagePlugin(pluginDir, outputFile);
-    console.log(chalk.cyan(`\n📁 输出文件: ${outputFile}\n`));
+    await packagePlugin(pluginDir, outputDir);
+    console.log(chalk.cyan(`\n📁 输出目录: ${outputDir}\n`));
   } catch (error) {
     console.error(chalk.red(`❌ 打包失败: ${(error as Error).message}`));
     process.exit(1);
@@ -692,9 +544,8 @@ async function packageOnlyPlugins(
       });
       continue;
     }
-    const outputFile = path.join(outputDir, `${pluginName}.kgpg`);
     try {
-      await packagePlugin(pluginDir, outputFile);
+      await packagePlugin(pluginDir, outputDir);
       results.push({ name: pluginName, success: true });
     } catch (error) {
       console.error(chalk.red(`❌ ${pluginName}: ${(error as Error).message}`));

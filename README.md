@@ -301,7 +301,7 @@ pnpm run package
 pnpm run package -- pixiv
 ```
 
-打包产物默认写入 `packed/`。打包工具依赖 Kabegame 主仓库构建出的 `kabegame-cli`，因此通常需要把本仓库放在 Kabegame 主项目中使用。
+打包产物默认写入 `packed/`。打包脚本要用 Kabegame 主仓库的插件 SDK 和依赖，因此需要把本仓库放在 Kabegame 主项目中使用，并在主仓库跑过 `deno install`。
 
 生成发布索引，或一键打包并生成索引：
 
